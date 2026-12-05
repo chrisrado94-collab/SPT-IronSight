@@ -79,21 +79,36 @@ namespace IronSightsWithOptics
         }
     }
 
+    // Подсвод underbarrel: method_10 тоже вызывает method_11, там режим целика не нужен
+    [HarmonyPatch(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.method_10))]
+    static class UnderbarrelFlagPatch
+    {
+        static void Prefix() { Method11Patch.InUnderbarrel = true; }
+        static void Finalizer() { Method11Patch.InUnderbarrel = false; }
+    }
+
     // Игра добавляет механический прицел в список режимов только если нет ни одного
     // оптического прицела, смотрящего вперёд (ветка "if (!flag)" в FindAimTransforms).
-    // После оригинального метода добавляем режим целика-мушки сами и обновляем состояние.
-    [HarmonyPatch(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.FindAimTransforms))]
-    static class FindAimTransformsPatch
+    // Режим целика добавляем ПЕРЕД method_11 (последний шаг FindAimTransforms):
+    //  - method_11 вызывает событие AvailableScopesChanged, на которое подписан
+    //    ValidateCurrentScopeIndex; если режима в списке ещё нет, он сбрасывает сохранённый AimIndex;
+    //  - CycleScopes и GetSightStateAfterChangeMagnification считают индексы режимов в порядке
+    //    прицелов в AllSlots, поэтому режим целика вставляем на соответствующее место, а не в конец.
+    [HarmonyPatch(typeof(ProceduralWeaponAnimation), nameof(ProceduralWeaponAnimation.method_11))]
+    static class Method11Patch
     {
+        internal static bool InUnderbarrel;
+
         static readonly FieldInfo CcvField = AccessTools.Field(typeof(ProceduralWeaponAnimation), "_ccv");
         static readonly FieldInfo DataField = AccessTools.Field(typeof(ProceduralWeaponAnimation), "_firearmAnimationData");
         static readonly FieldInfo GrenadeModeField = AccessTools.Field(typeof(ProceduralWeaponAnimation), "_isGrenadeMode");
 
-        static void Postfix(ProceduralWeaponAnimation __instance)
+        static void Prefix(ProceduralWeaponAnimation __instance)
         {
             try
             {
                 var pwa = __instance;
+                if (InUnderbarrel) return;
                 if (GrenadeModeField != null && (bool)GrenadeModeField.GetValue(pwa)) return;
 
                 var ccv = CcvField.GetValue(pwa) as ContainerCollectionView;
@@ -114,18 +129,41 @@ namespace IronSightsWithOptics
                     return;
                 }
 
-                list.Add(iron);
+                int index = InsertIndex(weapon, list, iron.Mod);
+                list.Insert(index, iron);
                 if (pwa.FirstPersonPointOfView && Plugin.SetupSightPair.Value)
                     pwa.method_15();
-                pwa.method_11();
 
                 if (Plugin.DebugLog.Value)
-                    Plugin.Log.LogInfo("[ironsights] added iron sight mode for " + weapon.TemplateId + ", modes: " + list.Count);
+                    Plugin.Log.LogInfo("[ironsights] added iron sight mode for " + weapon.TemplateId +
+                                       " at index " + index + ", modes: " + list.Count);
             }
             catch (Exception e)
             {
                 Plugin.Log.LogError("[ironsights] " + e);
             }
+        }
+
+        // Место режима в списке = после всех режимов прицелов, стоящих в AllSlots раньше этого целика
+        static int InsertIndex(Weapon weapon, List<ProceduralWeaponAnimation.SightNBone> list, SightComponent ironMod)
+        {
+            if (ironMod == null) return list.Count;
+            var sights = weapon.AllSlots
+                .Select(s => s.ContainedItem)
+                .Where(i => i != null)
+                .Select(i => i.GetItemComponent<SightComponent>())
+                .Where(c => c != null)
+                .ToList();
+            int pos = sights.IndexOf(ironMod);
+            if (pos < 0) return list.Count;
+            int index = 0;
+            foreach (var e in list)
+            {
+                if (e.Mod == null) continue;
+                int p = sights.IndexOf(e.Mod);
+                if (p >= 0 && p < pos) index++;
+            }
+            return Math.Min(index, list.Count);
         }
 
         static ProceduralWeaponAnimation.SightNBone FindIronSightEntry(
